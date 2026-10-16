@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 stignarnia
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# KWin binary plugins must match the exact KWin version: rebuild after every
+# KWin install or upgrade.
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = kwin
+
+[Action]
+Description = Rebuilding kwin-gpuswitch for the installed KWin...
+When = PostTransaction
+Exec = /usr/local/lib/kwin-gpuswitch/rebuild

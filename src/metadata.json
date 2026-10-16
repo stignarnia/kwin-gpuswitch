@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Name": "GPU Switch",
+        "Description": "Move compositing to another GPU without restarting KWin",
+        "License": "GPL",
+        "EnabledByDefault": true
+    }
+}

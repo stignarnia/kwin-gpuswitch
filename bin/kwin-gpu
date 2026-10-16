@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 stignarnia
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Command-line front end for the kwin-gpuswitch KWin plugin.
+
+set -uo pipefail
+shopt -s extglob
+
+readonly SERVICE=org.kde.KWin
+readonly OBJECT=/GpuSwitch
+readonly IFACE=org.kde.KWin.GpuSwitch
+readonly STATE_DIR=/var/lib/kwin-gpuswitch
+readonly REBUILD=/usr/local/lib/kwin-gpuswitch/rebuild
+
+usage() {
+    cat <<'EOF'
+Usage: kwin-gpu [command]
+
+  status                 current GPU, all GPUs and the screens each one drives (default)
+  nvidia | amd | intel   composite on the GPU from that vendor
+  discrete | integrated  composite on the discrete or integrated GPU
+  <PCI address>          composite on that GPU, e.g. 0000:64:00.0 or 64:00.0
+  auto on|off            turn automatic switching on or off
+  help                   show this help
+EOF
+}
+
+bus() {
+    busctl --user "$@" 2>/dev/null
+}
+
+# Prints the value of a simple property without its type prefix.
+property() {
+    local out
+    out=$(bus get-property "$SERVICE" "$OBJECT" "$IFACE" "$1") || return 1
+    out=${out#* }
+    out=${out#\"}
+    printf '%s\n' "${out%\"}"
+}
+
+require_plugin() {
+    bus introspect "$SERVICE" "$OBJECT" "$IFACE" >/dev/null && return 0
+
+    echo "kwin-gpu: live GPU switching is not available in this session." >&2
+    if ! bus introspect "$SERVICE" /KWin >/dev/null; then
+        echo "KWin is not reachable on the session bus. Run kwin-gpu as your desktop user, without sudo." >&2
+    elif [[ -f $STATE_DIR/build-failed ]]; then
+        local kwin reason log
+        kwin=$(sed -n 's/^kwin=//p' "$STATE_DIR/build-failed")
+        reason=$(sed -n 's/^reason=//p' "$STATE_DIR/build-failed")
+        log=$(sed -n 's/^log=//p' "$STATE_DIR/build-failed")
+        echo "The plugin could not be built for KWin $kwin: $reason" >&2
+        echo "Retry with: sudo $REBUILD   (build log: $log, history: journalctl -t kwin-gpuswitch)" >&2
+    elif [[ ! -f $STATE_DIR/plugin-path || ! -f $(<"$STATE_DIR/plugin-path") ]]; then
+        echo "The plugin is not installed. Run 'sudo ./install.sh' from the kwin-gpuswitch folder." >&2
+    else
+        echo "The plugin is installed but not loaded. KWin loads it at login; to load it now run:" >&2
+        echo "  busctl --user call org.kde.KWin /Plugins org.kde.KWin.Plugins LoadPlugin s kwin_gpuswitch" >&2
+    fi
+    echo "Nothing was changed." >&2
+    exit 1
+}
+
+# Prints "<pci> <vendor> <node>" for every GPU.
+gpu_list() {
+    local out
+    out=$(bus get-property "$SERVICE" "$OBJECT" "$IFACE" Gpus) || return 1
+    # Format: a(sss) <count> "pci" "vendor" "node" ...
+    xargs -n3 <<<"$(cut -d' ' -f3- <<<"$out")"
+}
+
+# Prints the enabled screens driven by the GPU at PCI address $1.
+screens_of() {
+    local connector names=()
+    for connector in /sys/class/drm/card*-*; do
+        [[ $(cat "$connector/enabled" 2>/dev/null) == enabled ]] || continue
+        [[ $(basename -- "$(readlink -f -- "$connector/device/device")") == "$1" ]] || continue
+        names+=("${connector##*/card+([0-9])-}")
+    done
+    if ((${#names[@]})); then
+        printf '%s\n' "${names[*]}"
+    else
+        printf '(none)\n'
+    fi
+}
+
+vendor_of() {
+    local list pci vendor node
+    list=$(gpu_list) || return
+    while read -r pci vendor node; do
+        [[ $pci == "$1" ]] && { printf '%s\n' "$vendor"; return; }
+    done <<<"$list"
+}
+
+cmd_status() {
+    require_plugin
+    local current auto list pci vendor node marker
+    current=$(property Current)
+    list=$(gpu_list)
+    if auto=$(property AutoSwitch); then
+        [[ $auto == true ]] && auto=on || auto=off
+    else
+        auto="not available in this plugin build"
+    fi
+    echo "Compositing on:      $current ($(vendor_of "$current"))"
+    echo "Automatic switching: $auto"
+    echo
+    echo "GPUs:"
+    while read -r pci vendor node; do
+        marker=" "
+        [[ $pci == "$current" ]] && marker="*"
+        printf '%s %-14s %-8s %-20s screens: %s\n' "$marker" "$pci" "$vendor" "$node" "$(screens_of "$pci")"
+    done <<<"$list"
+}
+
+cmd_switch() {
+    require_plugin
+    local result current
+    result=$(bus call "$SERVICE" "$OBJECT" "$IFACE" SwitchTo s "$1")
+    current=$(property Current)
+    if [[ $result == "b true" ]]; then
+        echo "Compositing on $current ($(vendor_of "$current"))."
+        return 0
+    fi
+    echo "kwin-gpu: could not switch to '$1': no GPU matches it, or KWin could not render on it." >&2
+    echo "Still compositing on $current ($(vendor_of "$current")). Details:" >&2
+    echo "  journalctl --user -u plasma-kwin_wayland -b | grep gpuswitch" >&2
+    return 1
+}
+
+cmd_auto() {
+    require_plugin
+    local value
+    case ${1:-} in
+        on) value=true ;;
+        off) value=false ;;
+        *) echo "kwin-gpu: use 'kwin-gpu auto on' or 'kwin-gpu auto off'" >&2; return 1 ;;
+    esac
+    if ! bus set-property "$SERVICE" "$OBJECT" "$IFACE" AutoSwitch b "$value"; then
+        echo "kwin-gpu: this plugin build has no automatic switching." >&2
+        return 1
+    fi
+    echo "Automatic switching: $1"
+}
+
+if [[ $EUID -eq 0 ]]; then
+    echo "kwin-gpu: run it as your desktop user, without sudo." >&2
+    exit 1
+fi
+
+case ${1:-status} in
+    status) cmd_status ;;
+    auto) cmd_auto "${2:-}" ;;
+    help | -h | --help) usage ;;
+    -*) usage >&2; exit 1 ;;
+    *) cmd_switch "$1" ;;
+esac

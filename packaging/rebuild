@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 stignarnia
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Builds kwin-gpuswitch against the installed KWin and installs the plugin.
+# Runs as root: from install.sh, from the pacman hook after every KWin update,
+# or by hand.
+
+set -uo pipefail
+
+readonly SRC_DIR=/usr/local/src/kwin-gpuswitch
+readonly STATE_DIR=/var/lib/kwin-gpuswitch
+readonly WORK_DIR=/var/cache/kwin-gpuswitch
+readonly BUILD_LOG=$WORK_DIR/build.log
+readonly FAILED_MARKER=$STATE_DIR/build-failed
+readonly PATH_RECORD=$STATE_DIR/plugin-path
+readonly PLUGIN_FILE=kwin_gpuswitch.so
+
+log() {
+    echo "kwin-gpuswitch: $*"
+    logger -t kwin-gpuswitch -- "$*" 2>/dev/null || true
+}
+
+fail() {
+    log "build for KWin $KWIN_VERSION failed: $*"
+    mkdir -p "$STATE_DIR"
+    printf 'kwin=%s\ndate=%s\nreason=%s\nlog=%s\n' "$KWIN_VERSION" "$(date -Is)" "$*" "$BUILD_LOG" >"$FAILED_MARKER"
+    # A plugin built for another KWin version is never loaded by KWin, so it
+    # only gets removed when its version tag does not match the installed KWin.
+    if [[ -f $PATH_RECORD ]]; then
+        local installed
+        installed=$(<"$PATH_RECORD")
+        if [[ -f $installed ]] && ! grep -qa "PluginFactoryInterface$KWIN_VERSION" "$installed"; then
+            rm -f -- "$installed"
+            log "removed $installed, it was built for a different KWin version"
+        fi
+    fi
+    exit 1
+}
+
+if [[ $EUID -ne 0 ]]; then
+    echo "kwin-gpuswitch: rebuild must run as root (sudo $0)" >&2
+    exit 1
+fi
+
+KWIN_VERSION=$(kwin_wayland --version 2>/dev/null | awk '{print $2}')
+KWIN_VERSION=${KWIN_VERSION:-unknown}
+
+exec 9>/run/kwin-gpuswitch.lock
+flock 9
+
+[[ -f $SRC_DIR/CMakeLists.txt ]] || fail "source not found in $SRC_DIR, run install.sh again"
+
+rm -rf -- "$WORK_DIR"
+mkdir -p "$WORK_DIR"
+
+log "building for KWin $KWIN_VERSION"
+{
+    cmake -S "$SRC_DIR" -B "$WORK_DIR/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF
+} >"$BUILD_LOG" 2>&1 || fail "configure step failed, see $BUILD_LOG"
+cmake --build "$WORK_DIR/build" -j"$(nproc)" >>"$BUILD_LOG" 2>&1 || fail "compile step failed, see $BUILD_LOG"
+DESTDIR="$WORK_DIR/stage" cmake --install "$WORK_DIR/build" >>"$BUILD_LOG" 2>&1 || fail "install step failed, see $BUILD_LOG"
+
+staged=$(find "$WORK_DIR/stage" -name "$PLUGIN_FILE" -print -quit)
+[[ -n $staged ]] || fail "the build produced no $PLUGIN_FILE, see $BUILD_LOG"
+
+# The running KWin has the current plugin mapped in memory: write a new file
+# next to it and rename it over the old one, never overwrite in place.
+target=${staged#"$WORK_DIR/stage"}
+target_dir=$(dirname -- "$target")
+install -d -m 0755 "$target_dir"
+install -m 0644 "$staged" "$target_dir/.$PLUGIN_FILE.new" || fail "could not write to $target_dir"
+mv -f -- "$target_dir/.$PLUGIN_FILE.new" "$target" || fail "could not replace $target"
+
+mkdir -p "$STATE_DIR"
+printf '%s\n' "$target" >"$PATH_RECORD"
+rm -f -- "$FAILED_MARKER"
+rm -rf -- "$WORK_DIR/build" "$WORK_DIR/stage"
+
+log "built for KWin $KWIN_VERSION, installed $target"
