@@ -8,3 +8,6 @@ compile_commands.json
 .vscode/
 .idea/
 *.user
+
+# Local agent notes (owner keeps these private)
+CLAUDE.md
