@@ -1,8 +1,7 @@
 # kwin-gpuswitch
 
 > [!WARNING]
-> This project was written with the help of AI and has only been tested on an
-> ASUS ROG Zephyrus G14 2025 (GA403WR).
+> This project was written with the help of AI.
 
 A KWin plugin that moves Plasma's compositing from one GPU to another during a
 running Wayland session. You stay logged in and every app keeps running:
@@ -30,6 +29,13 @@ alive, but closes Chromium, Electron, Firefox, GTK, Flutter and X11 apps.
 KWin 6.8 can move compositing to another GPU inside the running process. It
 does this when an external GPU is unplugged. kwin-gpuswitch makes that
 available on demand and can drive it from your screen setup.
+
+## Tested on
+
+| Device | CPU | iGPU | dGPU |
+| --- | --- | --- | --- |
+| ASUS ROG Zephyrus G14 2025 (GA403WR) | 24 × AMD Ryzen AI 9 HX 370 w/ Radeon 890M | AMD Radeon 890M Graphics | NVIDIA GeForce RTX 5070 Ti Laptop GPU |
+| ASUS TUF Gaming F15 FX506LI | 12 × Intel® Core™ i7-10750H CPU @ 2.60GHz | Intel® UHD Graphics | NVIDIA GeForce GTX 1650 Ti |
 
 ## Requirements
 
@@ -146,7 +152,7 @@ Changes apply immediately.
 
 The plugin takes no part in suspend or hibernate; KWin stays on whatever GPU
 it uses. Whether the discrete GPU's outputs survive sleep depends on the
-driver setup. On the tested laptop (NVIDIA open kernel modules 615, s2idle,
+driver setup. On the ROG Zephyrus G14 (NVIDIA open kernel modules 615, s2idle,
 hibernation to an encrypted swap file) this needed:
 
 - NVIDIA video memory preservation (`nvidia.NVreg_PreserveVideoMemoryAllocations=1`)
