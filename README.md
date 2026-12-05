@@ -94,9 +94,16 @@ If Plasma's shell (panels, wallpaper, desktop widgets) renders on the old GPU,
 it is restarted right after so that it renders on the new one; it is back
 within a couple of seconds. Without that restart KWin would copy every update
 of the panels and wallpaper from the old GPU, which costs frames on the new
-one. systemd allows the shell three starts per minute, so restarts are kept at
-least 31 seconds apart: a second switch within that time restarts the shell a
+one. Latte Dock gets the same treatment when it is running, and so does any
+other app listed in `RestartApps` (see [Configuration](#configuration)).
+systemd allows the shell three starts per minute, so restarts are kept at
+least 31 seconds apart: a second switch within that time restarts them a
 little later.
+
+An app is restarted only when it runs as a systemd service of its own, as
+Plasma's shell does and as apps started from Autostart do. An app started from
+a terminal or an app launcher can't be restarted that way and stays on the old
+GPU until you restart it.
 
 ### Automatic switching
 
@@ -128,7 +135,11 @@ setup changes.
 AutoSwitch=true        # automatic switching on/off
 FallbackGpu=auto       # GPU for mixed setups: auto (= integrated) or a PCI address
 SettleDelayMs=1500     # how long to wait after the last screen change before deciding
+RestartApps=plasmashell,latte-dock,latte-dock-ng   # apps restarted on the new GPU after a switch
 ```
+
+`RestartApps` takes executable names. Apps in the list that aren't installed
+or running are skipped. An empty value turns the restarts off.
 
 Changes apply immediately.
 

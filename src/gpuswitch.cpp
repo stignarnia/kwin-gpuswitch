@@ -24,6 +24,7 @@
 #include <QDBusMessage>
 #include <QDBusMetaType>
 #include <QDBusPendingCallWatcher>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QLoggingCategory>
@@ -46,7 +47,7 @@ constexpr uint16_t s_vendorIntel = 0x8086;
 constexpr uint16_t s_vendorNvidia = 0x10de;
 
 constexpr int s_defaultSettleDelayMs = 1500;
-constexpr qint64 s_shellRestartSpacingMs = 31000;
+constexpr qint64 s_restartSpacingMs = 31000;
 const QString s_configName = QStringLiteral("kwingpuswitchrc");
 
 // Compositor::m_primaryDevice is protected. A pointer-to-member taken through a
@@ -173,6 +174,88 @@ bool isUserSession(QString *why)
     return true;
 }
 
+// Apps that draw under or around every window. Each one that renders on the old
+// GPU is restarted after a switch, so that it renders on the new one.
+QStringList defaultRestartApps()
+{
+    return {QStringLiteral("plasmashell"), QStringLiteral("latte-dock"), QStringLiteral("latte-dock-ng")};
+}
+
+QString executableName(const QString &path)
+{
+    QString name = QFileInfo(path).fileName();
+    // A binary replaced by a package update shows up as "name (deleted)".
+    const QLatin1String deleted(" (deleted)");
+    if (name.endsWith(deleted)) {
+        name.chop(deleted.size());
+    }
+    return name;
+}
+
+QString readProcFile(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return QString();
+    }
+    return QString::fromUtf8(file.readAll());
+}
+
+QString cgroupOf(const QString &pid)
+{
+    const QStringList lines = readProcFile(QStringLiteral("/proc/%1/cgroup").arg(pid)).split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        if (line.startsWith(QLatin1String("0::"))) {
+            return line.mid(3);
+        }
+    }
+    return QString();
+}
+
+// Running processes of this user whose executable is named app. Processes of
+// other users are skipped, since their executable cannot be read.
+QStringList processesOf(const QString &app)
+{
+    QStringList ret;
+    const QDir proc(QStringLiteral("/proc"));
+    for (const QString &pid : proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        bool isPid = false;
+        pid.toUInt(&isPid);
+        if (isPid && executableName(QFile::symLinkTarget(proc.filePath(pid + QLatin1String("/exe")))) == app) {
+            ret.append(pid);
+        }
+    }
+    return ret;
+}
+
+// The systemd services that run app as their own process: the app's parent is
+// the systemd user manager and the app sits in a .service unit. An app started
+// from a terminal, or by another program, belongs to a unit shared with other
+// processes; restarting that unit would close them too, so it is left out.
+QStringList serviceUnitsOf(const QString &app)
+{
+    QStringList ret;
+    for (const QString &pid : processesOf(app)) {
+        const QString stat = readProcFile(QStringLiteral("/proc/%1/stat").arg(pid));
+        // The command name in field 2 can contain spaces; the fields after it
+        // start behind its closing parenthesis.
+        const QStringList fields = stat.mid(stat.lastIndexOf(QLatin1Char(')')) + 2).split(QLatin1Char(' '));
+        if (fields.size() < 2) {
+            continue;
+        }
+        const QString parent = fields[1];
+        if (readProcFile(QStringLiteral("/proc/%1/comm").arg(parent)).trimmed() != QLatin1String("systemd")
+            || !cgroupOf(parent).endsWith(QLatin1String("/init.scope"))) {
+            continue;
+        }
+        const QString unit = cgroupOf(pid).section(QLatin1Char('/'), -1);
+        if (unit.endsWith(QLatin1String(".service")) && !ret.contains(unit)) {
+            ret.append(unit);
+        }
+    }
+    return ret;
+}
+
 } // namespace
 
 GpuSwitch::GpuSwitch()
@@ -212,27 +295,28 @@ GpuSwitch::GpuSwitch()
             m_manualTarget = nullptr;
             m_manualOverride = false;
         }
-        if (m_shellDevice == device) {
-            m_shellDevice = nullptr;
-        }
+        m_appDevices.removeIf([device](QHash<QString, RenderDevice *>::iterator entry) {
+            return entry.value() == device;
+        });
     });
 
     // A client is given the compositing GPU when it connects and keeps it, so
-    // plasmashell's GPU is the one KWin composited on when it last connected.
-    // When the plugin is loaded into a running session plasmashell is already
-    // connected; it was started on the GPU KWin is on, since every switch
-    // restarts it.
-    m_shellDevice = Compositor::self() ? Compositor::self()->primaryDevice() : nullptr;
+    // an app's GPU is the one KWin composited on when it last connected.
+    noteRunningApps();
     connect(waylandServer()->display(), &Display::clientConnected, this, [this](ClientConnection *client) {
-        // plasmashell opens several connections; they all get the same GPU.
-        if (QFileInfo(client->executablePath()).fileName() == QLatin1String("plasmashell") && Compositor::self()
-            && m_shellDevice != Compositor::self()->primaryDevice()) {
-            m_shellDevice = Compositor::self()->primaryDevice();
-            qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: plasmashell connected, it renders on %s", qPrintable(describe(m_shellDevice)));
+        const QString app = executableName(client->executablePath());
+        if (!m_restartApps.contains(app) || !Compositor::self()) {
+            return;
+        }
+        // An app opens several connections; they all get the same GPU.
+        RenderDevice *device = Compositor::self()->primaryDevice();
+        if (!m_appDevices.contains(app) || m_appDevices.value(app) != device) {
+            m_appDevices.insert(app, device);
+            qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: %s connected, it renders on %s", qPrintable(app), qPrintable(describe(device)));
         }
     });
-    m_shellRestartTimer.setSingleShot(true);
-    connect(&m_shellRestartTimer, &QTimer::timeout, this, &GpuSwitch::updatePlasmaShell);
+    m_restartTimer.setSingleShot(true);
+    connect(&m_restartTimer, &QTimer::timeout, this, &GpuSwitch::updateApps);
 
     qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: loaded, compositing on %s, automatic switching %s",
            qPrintable(describe(Compositor::self() ? Compositor::self()->primaryDevice() : nullptr)),
@@ -393,60 +477,97 @@ bool GpuSwitch::switchTo(RenderDevice *target, const QString &reason)
     if (now != previous) {
         Q_EMIT compositor->primaryGpuChanged();
         qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: compositing on %s", qPrintable(describe(now)));
-        updatePlasmaShell();
+        updateApps();
         Q_EMIT Switched(current(), reason);
     }
     return now == target;
 }
 
-void GpuSwitch::updatePlasmaShell()
+void GpuSwitch::noteRunningApps()
+{
+    // Apps already running when the plugin is loaded into a session, or added
+    // to RestartApps while running, were started on the GPU KWin is on, since
+    // every switch restarts them.
+    RenderDevice *device = Compositor::self() ? Compositor::self()->primaryDevice() : nullptr;
+    for (const QString &app : std::as_const(m_restartApps)) {
+        if (!m_appDevices.contains(app) && !processesOf(app).isEmpty()) {
+            m_appDevices.insert(app, device);
+        }
+    }
+}
+
+void GpuSwitch::updateApps()
 {
     if (!Compositor::self()) {
         return;
     }
     RenderDevice *primary = Compositor::self()->primaryDevice();
-    if (m_shellDevice == primary) {
-        qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: plasmashell already renders on %s, not restarting it", qPrintable(describe(primary)));
+    QStringList apps;
+    for (const QString &app : std::as_const(m_restartApps)) {
+        if (!m_appDevices.contains(app)) {
+            continue;
+        }
+        if (processesOf(app).isEmpty()) {
+            m_appDevices.remove(app);
+            continue;
+        }
+        if (m_appDevices.value(app) == primary) {
+            qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: %s already renders on %s, not restarting it", qPrintable(app), qPrintable(describe(primary)));
+            continue;
+        }
+        apps.append(app);
+    }
+    if (apps.isEmpty()) {
         return;
     }
     // plasma-plasmashell.service allows 3 starts per minute, and login uses
     // one. Restarts spaced by more than half a minute stay within that limit;
     // an earlier one is postponed and re-checked when it is due.
-    if (m_lastShellRestart.isValid() && m_lastShellRestart.elapsed() < s_shellRestartSpacingMs) {
-        const qint64 wait = s_shellRestartSpacingMs - m_lastShellRestart.elapsed();
-        if (!m_shellRestartTimer.isActive()) {
-            m_shellRestartTimer.start(int(wait));
-            qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: plasmashell restart postponed by %lld s to respect systemd's restart limit", wait / 1000 + 1);
+    if (m_lastRestart.isValid() && m_lastRestart.elapsed() < s_restartSpacingMs) {
+        const qint64 wait = s_restartSpacingMs - m_lastRestart.elapsed();
+        if (!m_restartTimer.isActive()) {
+            m_restartTimer.start(int(wait));
+            qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: restart of %s postponed by %lld s to respect systemd's restart limit",
+                   qPrintable(apps.join(QStringLiteral(", "))), wait / 1000 + 1);
         }
         return;
     }
-    m_shellRestartTimer.stop();
-    m_lastShellRestart.start();
-    restartPlasmaShell();
+    m_restartTimer.stop();
+    m_lastRestart.start();
+    restartApps(apps);
 }
 
-void GpuSwitch::restartPlasmaShell()
+void GpuSwitch::restartApps(const QStringList &apps)
 {
     // Connected apps keep the GPU they were given when they connected, and KWin
-    // copies every update of their windows to the compositing GPU. plasmashell
-    // draws the wallpaper and panels under everything else, so it is restarted
-    // to reconnect on the new GPU. TryRestartUnit only restarts a running
-    // service: when plasmashell is not running (login screen, logout) nothing
-    // is started.
-    QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.systemd1"),
-                                                          QStringLiteral("/org/freedesktop/systemd1"),
-                                                          QStringLiteral("org.freedesktop.systemd1.Manager"),
-                                                          QStringLiteral("TryRestartUnit"));
-    message << QStringLiteral("plasma-plasmashell.service") << QStringLiteral("replace");
-    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [](QDBusPendingCallWatcher *watcher) {
-        if (watcher->isError()) {
-            qCWarning(KWIN_GPUSWITCH, "kwin-gpuswitch: could not restart plasmashell: %s", qPrintable(watcher->error().message()));
-        } else {
-            qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: restarting plasmashell on the new GPU");
+    // copies every update of their windows to the compositing GPU. The shell
+    // and docks draw under or around every window, so they are restarted to
+    // reconnect on the new GPU. TryRestartUnit only restarts a running
+    // service: when one stops in the meantime (logout) nothing is started.
+    for (const QString &app : apps) {
+        const QStringList units = serviceUnitsOf(app);
+        if (units.isEmpty()) {
+            qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: %s is not run by a systemd service of its own, not restarting it", qPrintable(app));
+            continue;
         }
-        watcher->deleteLater();
-    });
+        for (const QString &unit : units) {
+            QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.systemd1"),
+                                                                  QStringLiteral("/org/freedesktop/systemd1"),
+                                                                  QStringLiteral("org.freedesktop.systemd1.Manager"),
+                                                                  QStringLiteral("TryRestartUnit"));
+            message << unit << QStringLiteral("replace");
+            auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
+            connect(watcher, &QDBusPendingCallWatcher::finished, this, [app, unit](QDBusPendingCallWatcher *watcher) {
+                if (watcher->isError()) {
+                    qCWarning(KWIN_GPUSWITCH, "kwin-gpuswitch: could not restart %s (%s): %s",
+                              qPrintable(app), qPrintable(unit), qPrintable(watcher->error().message()));
+                } else {
+                    qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: restarting %s (%s) on the new GPU", qPrintable(app), qPrintable(unit));
+                }
+                watcher->deleteLater();
+            });
+        }
+    }
 }
 
 void GpuSwitch::loadConfig()
@@ -457,6 +578,7 @@ void GpuSwitch::loadConfig()
     m_autoSwitch = group.readEntry("AutoSwitch", true);
     m_fallbackGpu = group.readEntry("FallbackGpu", QStringLiteral("auto"));
     m_settleTimer.setInterval(std::max(0, group.readEntry("SettleDelayMs", s_defaultSettleDelayMs)));
+    m_restartApps = group.readEntry("RestartApps", defaultRestartApps());
 }
 
 void GpuSwitch::handleConfigFileEvent()
@@ -475,6 +597,7 @@ void GpuSwitch::handleConfigFileEvent()
 
     const bool wasAuto = m_autoSwitch;
     loadConfig();
+    noteRunningApps();
     qCInfo(KWIN_GPUSWITCH, "kwin-gpuswitch: configuration reloaded, automatic switching %s", m_autoSwitch ? "on" : "off");
     if (m_autoSwitch && !wasAuto) {
         m_manualOverride = false;

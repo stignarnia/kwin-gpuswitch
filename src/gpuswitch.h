@@ -14,8 +14,10 @@
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QFileSystemWatcher>
+#include <QHash>
 #include <QList>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 
 namespace KWin
@@ -56,8 +58,9 @@ Q_SIGNALS:
 private:
     RenderDevice *resolve(const QString &gpu) const;
     bool switchTo(RenderDevice *target, const QString &reason);
-    void updatePlasmaShell();
-    void restartPlasmaShell();
+    void noteRunningApps();
+    void updateApps();
+    void restartApps(const QStringList &apps);
 
     void loadConfig();
     void handleConfigFileEvent();
@@ -81,9 +84,10 @@ private:
     RenderDevice *m_manualTarget = nullptr;
     QString m_overrideSignature;
 
-    RenderDevice *m_shellDevice = nullptr;
-    QElapsedTimer m_lastShellRestart;
-    QTimer m_shellRestartTimer;
+    QStringList m_restartApps;
+    QHash<QString, RenderDevice *> m_appDevices;
+    QElapsedTimer m_lastRestart;
+    QTimer m_restartTimer;
 };
 
 } // namespace KWin
